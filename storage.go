@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -45,20 +46,25 @@ func newStorage(cfg *Config) (*Storage, error) {
 	return &Storage{client: c, bucket: bucket}, nil
 }
 
-// FindByHash returns the existing key for prefix+hash with any extension, or "".
-func (s *Storage) FindByHash(prefix, hash string) (string, error) {
+// FindByHash returns the newest existing key for prefix+stem with any extension, or "".
+// Several can exist after --force changed the extension; the newest is the current one.
+func (s *Storage) FindByHash(prefix, stem string) (string, error) {
 	out, err := s.client.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{
 		Bucket:  aws.String(s.bucket),
-		Prefix:  aws.String(prefix + hash + "."),
-		MaxKeys: aws.Int32(10),
+		Prefix:  aws.String(prefix + stem + "."),
+		MaxKeys: aws.Int32(100),
 	})
 	if err != nil {
-		return "", fmt.Errorf("list %s%s: %w", prefix, hash, err)
+		return "", fmt.Errorf("list %s%s: %w", prefix, stem, err)
 	}
-	if len(out.Contents) == 0 {
-		return "", nil
+	var best string
+	var bestTime time.Time
+	for _, o := range out.Contents {
+		if t := aws.ToTime(o.LastModified); best == "" || t.After(bestTime) {
+			best, bestTime = aws.ToString(o.Key), t
+		}
 	}
-	return aws.ToString(out.Contents[0].Key), nil
+	return best, nil
 }
 
 func (s *Storage) Exists(key string) (bool, error) {

@@ -64,7 +64,7 @@ Source: <https://docs.dogecloud.com/oss/api-tmp-token>
 - `OSS_FULL` because we need list, head and delete, not only upload. Scoped to our bucket and prefix (least privilege).
 - The docs' HTTP examples say `scope`, the parameter table and Go SDK say `scopes`. **`scopes` works** (verified live).
 - Response `data`: `Credentials.{accessKeyId, secretAccessKey, sessionToken}`, `ExpiredAt`, `Buckets[].{name, s3Bucket, s3Endpoint}`. We pick the entry whose `name` equals `config.bucket`.
-- Cached in `~/.cache/dogeup/token.json` (mode 600) together with the scope; reused while more than 5 minutes remain.
+- Cached in `~/.cache/dogeup/token.json` (mode 600) together with the scope and an owner fingerprint (truncated SHA-256 of the AccessKey, never the key itself); reused only when scope and owner match and more than 5 minutes remain.
 
 ### 4.3 S3
 Source: <https://docs.dogecloud.com/oss/sdk-full-go>
@@ -86,7 +86,7 @@ DogeCloud can transform images by appending a style name to the URL, but only on
 
 ```
 read → type?
-  SVG / AVIF ──────────────────────────────→ upload as-is
+  SVG / AVIF ──────────────────────────────→ upload as-is (AVIF: warn, metadata kept)
   animated GIF ────────────────────────────→ upload as-is
   JPEG / PNG / WebP / single-frame GIF
      → apply EXIF orientation (JPEG)
@@ -99,20 +99,23 @@ read → type?
      → non-JPEG source and original still smaller? → upload original
 ```
 
-- Re-encoding drops all metadata including GPS. JPEG originals are **never** uploaded as-is, because they are the ones likely to carry location data.
+- Re-encoding drops all metadata including GPS. JPEG originals are **never** uploaded as-is, because they are the ones most likely to carry location data.
+- AVIF has no usable Go codec, so it is passed through with a warning that EXIF/GPS is kept. (Possible fix: convert via macOS `sips` first.)
 - `Content-Type` follows the output; `Cache-Control: public, max-age=31536000, immutable`.
-- `--raw` skips this pipeline entirely.
+- `--raw` skips this pipeline entirely and stores the object under a separate stem (§6).
 
 ## 6. Object naming
 
 ```
-key = prefix + hex(sha256(original bytes))[:16] + output extension
-e.g. blog/3fa9c2e1b7d04e55.webp
+key = prefix + hex(sha256(original bytes))[:16] + ["-raw" if --raw] + output extension
+e.g. blog/3fa9c2e1b7d04e55.webp, blog/3fa9c2e1b7d04e55-raw.jpg
 ```
 
+- Raw uploads have their own stem, so a normal upload of the same original never dedups onto an unstripped raw object, and vice versa.
+
 - Hashing the **original** (not the output) means the original alone locates the object (`dogeup rm original.png`), and the key does not depend on encoder version or settings.
-- Because the extension depends on compression, lookup is `ListObjectsV2` with prefix `<prefix><hash>.`, done before compressing so duplicates skip all work.
-- Trade-off: changing `quality`/`max_width` does not re-process existing uploads. `--force` re-uploads, deletes a superseded key if the extension changed, and purges the old URL from the CDN.
+- Because the extension depends on compression, lookup is `ListObjectsV2` with prefix `<prefix><stem>.`, done before compressing so duplicates skip all work. If several objects match, the newest wins.
+- Trade-off: changing `quality`/`max_width` does not re-process existing uploads. `--force` re-uploads: same key → overwrite and purge the CDN; different extension → upload the new key and **keep** the old one (posts may still link it), printing the `dogeup replace` command that migrates and deletes it.
 - 64 bits of hash; collisions are negligible at blog scale.
 - Metadata `x-amz-meta-src` stores the URL-escaped original file name as a fallback clue.
 
@@ -120,7 +123,8 @@ e.g. blog/3fa9c2e1b7d04e55.webp
 
 - Patterns: `![alt](dest "title")`, `![alt](<dest>)`, `<img src="dest">` / `src='dest'`, reference definitions `[id]: dest`.
 - Only destinations with an image extension that are not remote (`://`, `//`, `data:`, `#`) are considered. Reference definitions for non-images are untouched.
-- Fenced code blocks (```` ``` ````/`~~~`) and inline code spans (matching backtick runs) are excluded.
+- Code is excluded, following CommonMark: fenced blocks (a closing fence must use the same character and be at least as long as the opener; unclosed fences run to EOF), indented blocks (≥4 columns after a blank line, tabs expanded to 4) and inline code spans (matching backtick runs). This errs towards treating text as code, e.g. a 4-space-indented list continuation after a blank line: a missed upload is harmless, publishing an example's local file is not.
+- Bare destinations may contain one level of balanced parentheses (`shot(1).png`); destinations with spaces must use `<…>`, as CommonMark requires.
 - Destinations are URL-unescaped (`%20`), `~` is expanded, relative paths resolve against the Markdown file's directory.
 - Each file is uploaded once even if referenced several times.
 - Output: `.bak` copy (unless `--no-backup`), then temp file + rename, preserving permissions.
@@ -141,15 +145,16 @@ Nothing depends on it; it only helps answer "where did this image come from".
 ## 9. Delete and replace
 
 **`dogeup rm <url | original>...`**
-1. Resolve the key: a URL must be on `domain` and under `prefix` (guards against deleting anything else); a local file is hashed and looked up.
+1. Resolve the key(s): a URL must be on `domain` and under `prefix` (guards against deleting anything else); a local file is hashed and both its processed and raw objects are looked up.
 2. `DeleteObject` (if it exists; otherwise warn and still purge).
 3. CDN refresh for the URL.
 4. List `.md` files under `md_root` / `--in` that still reference it (`file:line`).
 
 **`dogeup replace <old-url> <new-image>`**
-1. Upload the new image. Refuse if it maps to the same key.
-2. Rewrite the old URL to the new one in every `.md` under the directory (`.bak` kept). If rewriting fails, the old object is kept.
-3. Delete the old object and purge the CDN.
+1. Require a posts directory (`--in` or `md_root`); refuse before uploading otherwise, since deleting is only safe once references are rewritten.
+2. Upload the new image. Refuse if it maps to the same key.
+3. Rewrite the old URL outside code in every `.md` under the directory (`.bak` kept). Any read/write/walk error aborts and keeps the old object.
+4. Delete the old object, purge the CDN, and list remaining mentions (e.g. inside code).
 
 ## 10. Errors and security
 

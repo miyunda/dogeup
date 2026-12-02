@@ -11,7 +11,8 @@ import (
 
 var (
 	// ![alt](dest "title") — group 1 is the destination, optionally in <...>.
-	reInlineImage = regexp.MustCompile(`!\[[^\]]*\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)`)
+	// A bare destination may contain one level of balanced parentheses, e.g. shot(1).png.
+	reInlineImage = regexp.MustCompile(`!\[[^\]]*\]\(\s*(<[^>\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)`)
 	// <img src="dest"> — group 1 or 2 is the destination.
 	reHTMLImage = regexp.MustCompile(`(?i)<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')`)
 	// [id]: dest — reference definitions; only image files are touched.
@@ -24,31 +25,81 @@ type imageRef struct {
 	Path       string // resolved local file path
 }
 
-// codeRanges returns byte ranges covered by fenced code blocks and inline code spans.
-func codeRanges(src string) [][2]int {
-	var ranges [][2]int
-	var fence string
-	fenceStart := 0
-	pos := 0
-	var prose []([2]int)
-	for _, line := range strings.SplitAfter(src, "\n") {
-		trimmed := strings.TrimLeft(line, " ")
-		indent := len(line) - len(trimmed)
-		if fence == "" {
-			if indent <= 3 && (strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~")) {
-				fence = trimmed[:3]
-				fenceStart = pos
-			} else {
-				prose = append(prose, [2]int{pos, pos + len(line)})
-			}
-		} else if indent <= 3 && strings.HasPrefix(trimmed, fence) {
-			ranges = append(ranges, [2]int{fenceStart, pos + len(line)})
-			fence = ""
+// lineIndent returns the visual indent width (tabs to the next multiple of 4) and the rest of the line.
+func lineIndent(line string) (int, string) {
+	w := 0
+	for i, r := range line {
+		switch r {
+		case ' ':
+			w++
+		case '\t':
+			w += 4 - w%4
+		default:
+			return w, line[i:]
 		}
-		pos += len(line)
 	}
-	if fence != "" {
-		ranges = append(ranges, [2]int{fenceStart, len(src)})
+	return w, ""
+}
+
+// fenceRun returns the fence character and run length if s starts a code fence (CommonMark §4.5).
+func fenceRun(s string) (byte, int) {
+	if len(s) < 3 || (s[0] != '`' && s[0] != '~') {
+		return 0, 0
+	}
+	n := 0
+	for n < len(s) && s[n] == s[0] {
+		n++
+	}
+	if n < 3 || (s[0] == '`' && strings.ContainsRune(s[n:], '`')) {
+		return 0, 0
+	}
+	return s[0], n
+}
+
+// codeRanges returns byte ranges covered by fenced code blocks, indented code
+// blocks and inline code spans. Errs on the side of treating text as code: a
+// missed upload is harmless, publishing an example's local file is not.
+func codeRanges(src string) [][2]int {
+	var ranges, prose [][2]int
+	var fenceChar byte
+	var fenceLen, blockStart int
+	inIndented, prevBlank := false, true
+	pos := 0
+	for _, line := range strings.SplitAfter(src, "\n") {
+		start, end := pos, pos+len(line)
+		pos = end
+		content := strings.TrimRight(line, "\r\n")
+		indent, rest := lineIndent(content)
+		blank := strings.TrimSpace(content) == ""
+
+		if fenceChar != 0 {
+			// Closing fence: same char, at least as long, nothing but spaces after.
+			if c, n := fenceRun(rest); indent <= 3 && c == fenceChar && n >= fenceLen &&
+				strings.TrimSpace(rest[n:]) == "" {
+				ranges = append(ranges, [2]int{blockStart, end})
+				fenceChar = 0
+			}
+			continue
+		}
+		if c, n := fenceRun(rest); indent <= 3 && c != 0 {
+			fenceChar, fenceLen, blockStart = c, n, start
+			inIndented, prevBlank = false, false
+			continue
+		}
+		switch {
+		case blank:
+			// Blank lines neither start nor end an indented block.
+		case indent >= 4 && (prevBlank || inIndented):
+			inIndented = true
+			ranges = append(ranges, [2]int{start, end})
+		default:
+			inIndented = false
+			prose = append(prose, [2]int{start, end})
+		}
+		prevBlank = blank
+	}
+	if fenceChar != 0 {
+		ranges = append(ranges, [2]int{blockStart, len(src)})
 	}
 
 	// Inline code: a run of N backticks closes at the next run of exactly N.
@@ -164,6 +215,29 @@ func applyReplacements(src string, refs []imageRef, newDest map[string]string) s
 	}
 	b.WriteString(src[last:])
 	return b.String()
+}
+
+// replaceOutsideCode replaces old with new everywhere except inside code, returning the count.
+func replaceOutsideCode(src, old, new string) (string, int) {
+	code := codeRanges(src)
+	var b strings.Builder
+	n, last := 0, 0
+	for i := 0; ; {
+		j := strings.Index(src[i:], old)
+		if j < 0 {
+			break
+		}
+		at := i + j
+		if !inRanges(at, code) {
+			b.WriteString(src[last:at])
+			b.WriteString(new)
+			last = at + len(old)
+			n++
+		}
+		i = at + len(old)
+	}
+	b.WriteString(src[last:])
+	return b.String(), n
 }
 
 // writeFileAtomic writes via a temp file + rename, optionally keeping a .bak copy.

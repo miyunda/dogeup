@@ -5,7 +5,7 @@
 Compress blog images to WebP and upload them to [DogeCloud](https://www.dogecloud.com/) object storage, printing ready-to-paste Markdown image links.
 
 - Single Go binary, no runtime dependencies
-- Local WebP conversion, width limit, EXIF/GPS stripped — saves both storage and CDN traffic
+- Local WebP conversion, width limit, EXIF/GPS stripped from JPEG/PNG/WebP/GIF — saves both storage and CDN traffic
 - Objects are named by the **hash of the original file**: re-uploads are deduplicated and URLs never change
 - Whole-post mode: upload every local image in a Markdown file and rewrite the links in place
 - Delete / replace uploaded images, with automatic CDN cache purge
@@ -53,7 +53,7 @@ dogeup shot.png
 
 dogeup a.png b.jpg c.gif       # several at once
 dogeup --url shot.png          # bare URL instead of Markdown
-dogeup --raw shot.png          # skip compression
+dogeup --raw shot.png          # skip compression (stored separately as <hash>-raw.<ext>; metadata kept)
 dogeup --force shot.png        # re-compress and overwrite (e.g. after changing quality); purges CDN
 dogeup --no-copy shot.png      # don't touch the clipboard
 ```
@@ -66,7 +66,7 @@ dogeup post.md                 # upload and rewrite; original kept as post.md.ba
 dogeup post.md --no-backup
 ```
 
-Recognised: `![alt](path)`, `![alt](<path with spaces> "title")`, `<img src="path">`, and reference definitions `[id]: path`. Remote links and anything inside code blocks or inline code are left alone. Relative paths resolve against the Markdown file's directory. Missing files are reported and their links left unchanged.
+Recognised: `![alt](path)`, `![alt](<path with spaces> "title")`, `<img src="path">`, and reference definitions `[id]: path`. Remote links and anything inside code (fenced or indented blocks, inline code) are left alone. Unquoted paths may contain balanced parentheses (`shot(1).png`); paths with spaces need `<…>`. Relative paths resolve against the Markdown file's directory. Missing files are reported and their links left unchanged.
 
 ### Delete
 
@@ -83,7 +83,7 @@ Deletes the object, purges the URL from the CDN, then lists posts under `md_root
 dogeup replace https://img.example.com/blog/3fa9c2e1b7d04e55.webp redacted.png --in ~/blog/content
 ```
 
-Uploads the new image, rewrites every `.md` under the directory from the old URL to the new one (with `.bak` copies), then deletes the old object and purges the CDN.
+Requires a posts directory (`--in` or `md_root`). Uploads the new image, rewrites the old URL outside code in every `.md` under the directory (with `.bak` copies), then deletes the old object and purges the CDN. If any file cannot be read or written, the old object is kept.
 
 ### Upload log
 
@@ -113,5 +113,7 @@ Run it via the command palette → `task: spawn`.
 ## Caveats
 
 - **Deleted is not gone.** `rm` purges the CDN, but readers' browser caches, RSS readers and archives (archive.org etc.) may keep copies. Act early on sensitive images.
+- AVIF and SVG are uploaded as-is. AVIF metadata (EXIF/GPS) is **not** stripped; you get a warning.
+- If `--force` produces a different extension than before, the old object is kept (posts may still link it). Use `dogeup replace` to migrate and delete it.
 - Hash-based URLs are unguessable, so images no post links to cannot be enumerated by outsiders.
 - If your CDN domain has no valid HTTPS certificate yet, set `domain` to `http://…` or fix the certificate first, otherwise the images will not load on an HTTPS blog.

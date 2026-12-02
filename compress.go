@@ -49,8 +49,12 @@ func passthrough(data []byte, ext, note string) *Compressed {
 
 func compress(data []byte, name string, quality, maxWidth int) (*Compressed, error) {
 	ext := strings.ToLower(filepath.Ext(name))
-	if ext == ".svg" || ext == ".avif" {
+	if ext == ".svg" {
 		return passthrough(data, ext, "as-is"), nil
+	}
+	if ext == ".avif" {
+		// No usable AVIF codec in Go; the caller warns that metadata is kept.
+		return passthrough(data, ext, "as-is, metadata kept"), nil
 	}
 
 	_, format, err := image.DecodeConfig(bytes.NewReader(data))

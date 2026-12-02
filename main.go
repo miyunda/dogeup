@@ -199,27 +199,35 @@ func processMarkdown(mdPath string, getUploader func() (*Uploader, error), dryRu
 	return failed
 }
 
-// resolveKey turns a URL on our domain, or a local original image, into an object key.
-func resolveKey(cfg *Config, store *Storage, arg string) (string, error) {
+// resolveKeys turns a URL on our domain, or a local original image, into object keys.
+// An original may have both a processed and a --raw upload; both are returned.
+func resolveKeys(cfg *Config, store *Storage, arg string) ([]string, error) {
 	if strings.HasPrefix(arg, "http://") || strings.HasPrefix(arg, "https://") {
 		key, ok := cfg.KeyFromURL(arg)
 		if !ok {
-			return "", fmt.Errorf("%s is not under %s/%s", arg, cfg.Domain, cfg.Prefix)
+			return nil, fmt.Errorf("%s is not under %s/%s", arg, cfg.Domain, cfg.Prefix)
 		}
-		return key, nil
+		return []string{key}, nil
 	}
 	data, err := os.ReadFile(arg)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	key, err := store.FindByHash(cfg.Prefix, contentHash(data))
-	if err != nil {
-		return "", err
+	hash := contentHash(data)
+	var keys []string
+	for _, raw := range []bool{false, true} {
+		key, err := store.FindByHash(cfg.Prefix, objectStem(hash, raw))
+		if err != nil {
+			return nil, err
+		}
+		if key != "" {
+			keys = append(keys, key)
+		}
 	}
-	if key == "" {
-		return "", fmt.Errorf("%s has not been uploaded", arg)
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("%s has not been uploaded", arg)
 	}
-	return key, nil
+	return keys, nil
 }
 
 func deleteAndPurge(cfg *Config, store *Storage, key string) error {
@@ -265,16 +273,20 @@ func runRm(args []string) error {
 
 	failed := 0
 	for _, t := range targets {
-		key, err := resolveKey(cfg, store, t)
-		if err == nil {
-			err = deleteAndPurge(cfg, store, key)
-		}
+		keys, err := resolveKeys(cfg, store, t)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s  FAILED: %v\n", t, err)
 			failed++
 			continue
 		}
-		reportReferences(dir, cfg.URLFor(key))
+		for _, key := range keys {
+			if err := deleteAndPurge(cfg, store, key); err != nil {
+				fmt.Fprintf(os.Stderr, "%s  FAILED: %v\n", t, err)
+				failed++
+				continue
+			}
+			reportReferences(dir, cfg.URLFor(key))
+		}
 	}
 	if failed > 0 {
 		return fmt.Errorf("%d item(s) failed", failed)
@@ -334,6 +346,13 @@ func runReplace(args []string) error {
 	if *in != "" {
 		dir = *in
 	}
+	// Deleting the old object is only safe once every reference has been rewritten.
+	if dir == "" {
+		return errors.New("replace needs the posts directory: set md_root or pass --in <dir>")
+	}
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		return fmt.Errorf("--in %s: not a directory", dir)
+	}
 
 	up, err := newUploader(cfg)
 	if err != nil {
@@ -348,31 +367,33 @@ func runReplace(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "%s  %s\n%s\n", newImg, res.Summary(), res.URL)
 
-	if dir == "" {
-		warnf("no md_root or --in given; references were not rewritten")
-	} else {
-		err := walkMarkdown(dir, func(p string) error {
-			b, err := os.ReadFile(p)
-			if err != nil || !strings.Contains(string(b), oldURL) {
-				return nil
-			}
-			out := strings.ReplaceAll(string(b), oldURL, res.URL)
-			if err := writeFileAtomic(p, []byte(out), !*noBackup); err != nil {
-				return fmt.Errorf("%s: %w", p, err)
-			}
-			fmt.Fprintf(os.Stderr, "  rewrote %s\n", p)
-			return nil
-		})
+	err = walkMarkdown(dir, func(p string) error {
+		b, err := os.ReadFile(p)
 		if err != nil {
-			return fmt.Errorf("new image uploaded but rewrite failed, old image kept: %w", err)
+			return err
 		}
+		src := string(b)
+		if !strings.Contains(src, oldURL) {
+			return nil
+		}
+		out, n := replaceOutsideCode(src, oldURL, res.URL)
+		if n == 0 {
+			fmt.Fprintf(os.Stderr, "  %s mentions the old URL only inside code; left unchanged\n", p)
+			return nil
+		}
+		if err := writeFileAtomic(p, []byte(out), !*noBackup); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		fmt.Fprintf(os.Stderr, "  rewrote %s (%d)\n", p, n)
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("rewrite failed, old image kept (new image is at %s): %w", res.URL, err)
 	}
 	if err := deleteAndPurge(cfg, up.store, oldKey); err != nil {
 		return err
 	}
-	if dir != "" {
-		reportReferences(dir, oldURL)
-	}
+	reportReferences(dir, oldURL)
 	return nil
 }
 

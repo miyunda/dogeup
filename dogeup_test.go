@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSignMatchesDocVector(t *testing.T) {
@@ -140,5 +142,89 @@ func TestCompressSVGPassthrough(t *testing.T) {
 	c, err := compress([]byte("<svg/>"), "x.svg", 80, 2000)
 	if err != nil || c.ContentType != "image/svg+xml" || string(c.Data) != "<svg/>" {
 		t.Fatalf("%v %+v", err, c)
+	}
+}
+
+func TestCodeBlocksAreSkipped(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "a.png"), []byte("x"), 0o644)
+	cases := []struct {
+		name string
+		src  string
+		want int
+	}{
+		{"four-backtick fence containing ```", "````md\n```\n![x](a.png)\n```\n````\n![y](a.png)\n", 1},
+		{"tilde fence", "~~~\n![x](a.png)\n~~~\n", 0},
+		{"unclosed fence runs to EOF", "```\n![x](a.png)\n", 0},
+		{"short closer does not close", "````\n![x](a.png)\n```\n![y](a.png)\n", 0},
+		{"indented code after blank line", "text\n\n    ![x](a.png)\n\n    ![y](a.png)\n", 0},
+		{"tab-indented code", "\n\t![x](a.png)\n", 0},
+		{"indented lazy continuation is prose", "para\n    ![x](a.png)\n", 1},
+		{"backtick info string with backtick is not a fence", "``` a`b\n![x](a.png)\n", 1},
+		{"inline code", "see `![x](a.png)` and ![y](a.png)\n", 1},
+	}
+	for _, tc := range cases {
+		if got := len(findLocalImages(tc.src, dir)); got != tc.want {
+			t.Errorf("%s: got %d refs, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestBalancedParensInDestination(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "shot(1).png"), []byte("x"), 0o644)
+	refs := findLocalImages(`![s](shot(1).png "t") and ![s](shot(1).png)`, dir)
+	if len(refs) != 2 || refs[0].Dest != "shot(1).png" || refs[0].Path == "" {
+		t.Fatalf("refs = %+v", refs)
+	}
+}
+
+func TestReplaceOutsideCode(t *testing.T) {
+	old, nu := "https://cdn/old.webp", "https://cdn/new.webp"
+	src := "![a](" + old + ")\n```\n![b](" + old + ")\n```\n`" + old + "`\n<img src=\"" + old + "\">\n"
+	out, n := replaceOutsideCode(src, old, nu)
+	if n != 2 {
+		t.Fatalf("n = %d, want 2\n%s", n, out)
+	}
+	if strings.Count(out, old) != 2 || strings.Count(out, nu) != 2 {
+		t.Fatalf("unexpected output:\n%s", out)
+	}
+}
+
+func TestObjectStemSeparatesRaw(t *testing.T) {
+	if objectStem("abc", false) != "abc" || objectStem("abc", true) != "abc-raw" {
+		t.Fatal("unexpected stems")
+	}
+	// FindByHash lists prefix+stem+".", so a processed lookup can never match a raw key.
+	if strings.HasPrefix("blog/abc-raw.jpg", "blog/"+objectStem("abc", false)+".") {
+		t.Fatal("processed lookup would match raw object")
+	}
+}
+
+func TestTokenCacheIsPerAccount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token.json")
+	scope := "bucket:blog/*"
+	tok := tmpToken{ExpiredAt: time.Now().Add(time.Hour).Unix(), Scope: scope, Owner: keyFingerprint("AK_A")}
+	b, _ := json.Marshal(tok)
+	os.WriteFile(path, b, 0o600)
+
+	if loadCachedToken(path, scope, keyFingerprint("AK_A")) == nil {
+		t.Fatal("same account should hit the cache")
+	}
+	if loadCachedToken(path, scope, keyFingerprint("AK_B")) != nil {
+		t.Fatal("different account must not reuse the cached token")
+	}
+	if loadCachedToken(path, "bucket:other/*", keyFingerprint("AK_A")) != nil {
+		t.Fatal("different scope must not reuse the cached token")
+	}
+	if strings.Contains(string(b), "AK_A") {
+		t.Fatal("cache must not contain the AccessKey")
+	}
+
+	tok.ExpiredAt = time.Now().Add(time.Minute).Unix()
+	b, _ = json.Marshal(tok)
+	os.WriteFile(path, b, 0o600)
+	if loadCachedToken(path, scope, keyFingerprint("AK_A")) != nil {
+		t.Fatal("token expiring within 5 minutes must not be reused")
 	}
 }

@@ -34,6 +34,15 @@ func newUploader(cfg *Config) (*Uploader, error) {
 	return &Uploader{cfg: cfg, store: s}, nil
 }
 
+// objectStem is the key without prefix and extension. Raw uploads get their own stem
+// so a later normal upload never dedups onto an unstripped original (and vice versa).
+func objectStem(hash string, raw bool) string {
+	if raw {
+		return hash + "-raw"
+	}
+	return hash
+}
+
 func contentHash(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])[:16]
@@ -44,8 +53,8 @@ func (u *Uploader) Upload(path, mdPath string) (*UploadResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	hash := contentHash(data)
-	existing, err := u.store.FindByHash(u.cfg.Prefix, hash)
+	stem := objectStem(contentHash(data), u.Raw)
+	existing, err := u.store.FindByHash(u.cfg.Prefix, stem)
 	if err != nil {
 		return nil, err
 	}
@@ -59,22 +68,25 @@ func (u *Uploader) Upload(path, mdPath string) (*UploadResult, error) {
 	} else if c, err = compress(data, path, u.cfg.Quality, u.cfg.MaxWidth); err != nil {
 		return nil, err
 	}
+	if c.Ext == ".avif" {
+		warnf("%s: AVIF is uploaded as-is; its metadata (EXIF/GPS) is NOT stripped", path)
+	}
 
-	key := u.cfg.Prefix + hash + c.Ext
+	key := u.cfg.Prefix + stem + c.Ext
 	if err := u.store.Put(key, c.Data, c.ContentType, filepath.Base(path)); err != nil {
 		return nil, err
 	}
 
-	if existing != "" {
-		// --force overwrote (or superseded) an object the CDN may have cached.
-		if existing != key {
-			if err := u.store.Delete(existing); err != nil {
-				warnf("%v", err)
-			}
-		}
+	switch {
+	case existing == key:
+		// --force overwrote an object the CDN may have cached.
 		if _, err := refreshCDN(u.cfg, u.cfg.URLFor(existing)); err != nil {
 			warnf("CDN refresh: %v", err)
 		}
+	case existing != "":
+		// The extension changed. Posts may still link the old URL, so never delete it here.
+		warnf("old object kept: %s\n  to migrate posts and delete it: dogeup replace %s %s --in <dir>",
+			u.cfg.URLFor(existing), u.cfg.URLFor(existing), path)
 	}
 
 	abs, _ := filepath.Abs(path)

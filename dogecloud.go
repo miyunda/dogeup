@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -85,22 +86,40 @@ type tmpToken struct {
 		S3Bucket   string `json:"s3Bucket"`
 		S3Endpoint string `json:"s3Endpoint"`
 	} `json:"Buckets"`
-	// Scope is not part of the API response; stored so a config change invalidates the cache.
+	// Scope and Owner are not part of the API response; stored so that a config
+	// or account change invalidates the cache.
 	Scope string `json:"scope"`
+	Owner string `json:"owner"`
+}
+
+// keyFingerprint identifies the account without storing the AccessKey itself.
+func keyFingerprint(accessKey string) string {
+	sum := sha256.Sum256([]byte("dogeup-token-owner:" + accessKey))
+	return hex.EncodeToString(sum[:8])
+}
+
+func loadCachedToken(path, scope, owner string) *tmpToken {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var t tmpToken
+	if json.Unmarshal(b, &t) != nil || t.Scope != scope || t.Owner != owner ||
+		time.Until(time.Unix(t.ExpiredAt, 0)) <= 5*time.Minute {
+		return nil
+	}
+	return &t
 }
 
 // getToken returns OSS_FULL temporary credentials scoped to bucket:prefix*,
 // reusing a cached token while it has more than 5 minutes left.
 func getToken(cfg *Config) (*tmpToken, error) {
 	scope := cfg.Bucket + ":" + cfg.Prefix + "*"
+	owner := keyFingerprint(cfg.AccessKey)
 	cachePath := filepath.Join(cacheDir(), "token.json")
 
-	if b, err := os.ReadFile(cachePath); err == nil {
-		var t tmpToken
-		if json.Unmarshal(b, &t) == nil && t.Scope == scope &&
-			time.Until(time.Unix(t.ExpiredAt, 0)) > 5*time.Minute {
-			return &t, nil
-		}
+	if t := loadCachedToken(cachePath, scope, owner); t != nil {
+		return t, nil
 	}
 
 	body, _ := json.Marshal(map[string]any{
@@ -112,7 +131,7 @@ func getToken(cfg *Config) (*tmpToken, error) {
 	if err := callAPI(cfg, "/auth/tmp_token.json", "application/json", body, &t); err != nil {
 		return nil, err
 	}
-	t.Scope = scope
+	t.Scope, t.Owner = scope, owner
 
 	if err := os.MkdirAll(cacheDir(), 0o700); err == nil {
 		b, _ := json.Marshal(t)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/draw"
@@ -12,7 +13,7 @@ import (
 	"strings"
 
 	"github.com/chai2010/webp"
-	_ "github.com/gen2brain/heic" // registers the "heic" decoder (libheif as WASM, no cgo)
+	"github.com/gen2brain/heic" // libheif as WASM, no cgo
 	"github.com/rwcarlsen/goexif/exif"
 	xdraw "golang.org/x/image/draw"
 )
@@ -38,6 +39,31 @@ var imageExts = map[string]bool{
 
 func isImagePath(p string) bool { return imageExts[strings.ToLower(filepath.Ext(p))] }
 
+// heifBrands are the ftyp brands of HEVC-coded HEIF. The generic mif1/miaf brands are
+// not enough on their own because AVIF uses them too.
+var heifBrands = map[string]bool{
+	"heic": true, "heix": true, "heim": true, "heis": true,
+	"hevc": true, "hevx": true, "hevm": true, "hevs": true,
+}
+
+// isHEIF checks the major and compatible brands. image.Decode's sniffing only knows a
+// few major brands and misses files whose major brand is mif1.
+func isHEIF(data []byte) bool {
+	if len(data) < 16 || string(data[4:8]) != "ftyp" {
+		return false
+	}
+	end := min(int(binary.BigEndian.Uint32(data)), len(data))
+	if heifBrands[string(data[8:12])] {
+		return true
+	}
+	for i := 16; i+4 <= end; i += 4 {
+		if heifBrands[string(data[i:i+4])] {
+			return true
+		}
+	}
+	return false
+}
+
 func passthrough(data []byte, ext, note string) *Compressed {
 	ext = strings.ToLower(ext)
 	if ext == ".jpeg" {
@@ -60,19 +86,26 @@ func compress(data []byte, name string, quality, maxWidth int) (*Compressed, err
 		return passthrough(data, ext, "as-is, metadata kept"), nil
 	}
 
-	_, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("unsupported image %s: %w", name, err)
-	}
-	if format == "gif" {
-		if g, err := gif.DecodeAll(bytes.NewReader(data)); err == nil && len(g.Image) > 1 {
-			return passthrough(data, ".gif", "animated gif, as-is"), nil
+	var img image.Image
+	var err error
+	format := "heic"
+	if isHEIF(data) {
+		// libheif applies irot/imir; HEIF ignores the EXIF orientation tag by design.
+		if img, err = heic.Decode(bytes.NewReader(data)); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", name, err)
 		}
-	}
-
-	img, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("decode %s: %w", name, err)
+	} else {
+		if _, format, err = image.DecodeConfig(bytes.NewReader(data)); err != nil {
+			return nil, fmt.Errorf("unsupported image %s: %w", name, err)
+		}
+		if format == "gif" {
+			if g, err := gif.DecodeAll(bytes.NewReader(data)); err == nil && len(g.Image) > 1 {
+				return passthrough(data, ".gif", "animated gif, as-is"), nil
+			}
+		}
+		if img, _, err = image.Decode(bytes.NewReader(data)); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", name, err)
+		}
 	}
 	if format == "jpeg" {
 		img = applyOrientation(img, jpegOrientation(data))

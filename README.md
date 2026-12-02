@@ -15,7 +15,7 @@ Design details: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Install
 
-macOS (Apple Silicon / Intel) and Linux (amd64 / arm64):
+macOS 12+ (Apple Silicon / Intel) and Linux (amd64 / arm64, static binary, any distribution):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/miyunda/dogeup/main/install.sh | sh

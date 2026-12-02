@@ -16,31 +16,50 @@ jobs:
         include:
           - { goos: darwin, goarch: arm64, runner: macos-latest, cc: clang }
           - { goos: darwin, goarch: amd64, runner: macos-latest, cc: clang -arch x86_64 }
-          - { goos: linux, goarch: amd64, runner: ubuntu-24.04, cc: gcc }
-          - { goos: linux, goarch: arm64, runner: ubuntu-24.04-arm, cc: gcc }
+          - { goos: linux, goarch: amd64, runner: ubuntu-24.04 }
+          - { goos: linux, goarch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
-    env:
-      CGO_ENABLED: "1"
-      GOOS: ${{ matrix.goos }}
-      GOARCH: ${{ matrix.goarch }}
-      CC: ${{ matrix.cc }}
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v4
+      - run: mkdir dist
+
       - uses: actions/setup-go@v5
+        if: matrix.goos == 'darwin'
         with:
           go-version-file: go.mod
-      - name: Test
-        if: matrix.goarch != 'amd64' || matrix.goos != 'darwin'
+      - name: Test (macOS)
+        if: matrix.goos == 'darwin' && matrix.goarch == 'arm64'
         run: go test ./...
-      - name: Build
+      - name: Build (macOS)
+        if: matrix.goos == 'darwin'
+        env:
+          CGO_ENABLED: "1"
+          GOARCH: ${{ matrix.goarch }}
+          CC: ${{ matrix.cc }}
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/dogeup .
+
+      # Static musl build: runs on any distro regardless of its glibc version.
+      - name: Test and build (Linux, static)
+        if: matrix.goos == 'linux'
         run: |
-          go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/dogeup .
-          cp README.md README_CN.md dist/
-          tar -C dist -czf "dogeup_${GOOS}_${GOARCH}.tar.gz" dogeup README.md README_CN.md
+          go_version=$(awk '/^go /{print $2}' go.mod)
+          docker run --rm -v "$PWD:/src" -w /src -e CGO_ENABLED=1 -e VERSION="$GITHUB_REF_NAME" \
+            "golang:${go_version}-alpine" sh -euc '
+              apk add --no-cache build-base >/dev/null
+              go test -buildvcs=false ./...
+              go build -buildvcs=false -trimpath \
+                -ldflags "-s -w -X main.version=$VERSION -linkmode external -extldflags -static" \
+                -o dist/dogeup .'
+          file dist/dogeup | tee /dev/stderr | grep -q 'statically linked'
+
       - name: Smoke test
         if: matrix.goarch != 'amd64' || matrix.goos != 'darwin'
         run: dist/dogeup version
+      - name: Package
+        run: |
+          cp README.md README_CN.md dist/
+          tar -C dist -czf "dogeup_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" dogeup README.md README_CN.md
       - uses: actions/upload-artifact@v4
         with:
           name: dogeup_${{ matrix.goos }}_${{ matrix.goarch }}

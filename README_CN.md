@@ -15,7 +15,7 @@
 
 ## 安装
 
-支持 macOS（Apple Silicon / Intel）和 Linux（amd64 / arm64）：
+支持 macOS 12+（Apple Silicon / Intel）和 Linux（amd64 / arm64，静态链接，不挑发行版）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/miyunda/dogeup/main/install.sh | sh

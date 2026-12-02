@@ -230,26 +230,58 @@ func TestTokenCacheIsPerAccount(t *testing.T) {
 }
 
 func TestCompressHEIC(t *testing.T) {
-	// 64x32 photo rotated 90° via the HEIC irot box; decoding must apply it.
-	data, err := os.ReadFile("testdata/rotated.heic")
-	if err != nil {
-		t.Fatal(err)
-	}
 	if !isImagePath("IMG_0001.HEIC") {
 		t.Fatal(".HEIC should be treated as an image")
 	}
-	c, err := compress(data, "rotated.heic", 80, 2000)
-	if err != nil {
-		t.Fatal(err)
+	// Both fixtures store 64x32 pixels with irot = 90° anticlockwise, so the upright
+	// image is 32x64. mif1.heic has major brand mif1 (heic only in compatible brands).
+	for _, name := range []string{"irot90.heic", "mif1.heic"} {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("testdata", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := compress(data, name, 80, 2000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Ext != ".webp" || c.ContentType != "image/webp" {
+				t.Fatalf("got %s %s, want .webp", c.Ext, c.ContentType)
+			}
+			cfg, _, err := image.DecodeConfig(bytes.NewReader(c.Data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Width != 32 || cfg.Height != 64 {
+				t.Fatalf("size %dx%d, want 32x64 (irot not applied?)", cfg.Width, cfg.Height)
+			}
+		})
 	}
-	if c.Ext != ".webp" || c.ContentType != "image/webp" {
-		t.Fatalf("got %s %s, want .webp", c.Ext, c.ContentType)
+}
+
+func TestIsHEIF(t *testing.T) {
+	ftyp := func(major string, compat ...string) []byte {
+		b := []byte{0, 0, 0, byte(16 + 4*len(compat)), 'f', 't', 'y', 'p'}
+		b = append(b, major...)
+		b = append(b, 0, 0, 0, 0)
+		for _, c := range compat {
+			b = append(b, c...)
+		}
+		return b
 	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(c.Data))
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		data []byte
+		want bool
+	}{
+		{ftyp("heic", "mif1", "heic"), true},
+		{ftyp("mif1", "miaf", "heic"), true},
+		{ftyp("avif", "mif1", "miaf"), false},
+		{ftyp("mif1", "avif"), false},
+		{[]byte("\x89PNG\r\n\x1a\n........"), false},
 	}
-	if cfg.Width != 32 || cfg.Height != 64 {
-		t.Fatalf("size %dx%d, want 32x64 (rotation not applied?)", cfg.Width, cfg.Height)
+	for i, c := range cases {
+		if got := isHEIF(c.data); got != c.want {
+			t.Errorf("case %d: isHEIF = %v, want %v", i, got, c.want)
+		}
 	}
 }

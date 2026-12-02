@@ -68,8 +68,11 @@ func (u *Uploader) Upload(path, mdPath string) (*UploadResult, error) {
 	} else if c, err = compress(data, path, u.cfg.Quality, u.cfg.MaxWidth); err != nil {
 		return nil, err
 	}
-	if c.Ext == ".avif" {
+	switch c.Ext {
+	case ".avif":
 		warnf("%s: AVIF is uploaded as-is; its metadata (EXIF/GPS) is NOT stripped", path)
+	case ".heic", ".heif":
+		warnf("%s: uploaded raw; most browsers cannot display HEIC and its metadata (EXIF/GPS) is NOT stripped", path)
 	}
 
 	key := u.cfg.Prefix + stem + c.Ext

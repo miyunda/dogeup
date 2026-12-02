@@ -12,7 +12,7 @@ Usage is in the [README](../README.md). This document records implementation dec
 
 **Non-goals (for now)**
 - Typora / Obsidian / Zed plugins (Zed calls the CLI via `tasks.json`)
-- Uploading straight from the clipboard, HEIC input (see §11)
+- Uploading straight from the clipboard (see §12)
 - Orphan cleanup, a local database
 
 ## 2. Code layout
@@ -32,6 +32,7 @@ Usage is in the [README](../README.md). This document records implementation dec
 | Purpose | Choice | Why |
 |---|---|---|
 | WebP encode/decode | `github.com/chai2010/webp` | Go's stdlib cannot encode WebP; this embeds libwebp via cgo, so no runtime dependency |
+| HEIC decode | `github.com/gen2brain/heic` | libheif + libde265 compiled to WASM and run by wazero: no cgo, works on every release target. Uses a system libheif via purego if one is installed (never in the static Linux build). ~0.8 s for 16 MP, +4 MB binary |
 | EXIF orientation | `github.com/rwcarlsen/goexif` | read-only, Orientation tag |
 | Resize | `golang.org/x/image/draw` (CatmullRom) | |
 | S3 | `aws-sdk-go-v2` | DogeCloud's docs use v1, which is end-of-life |
@@ -88,7 +89,7 @@ DogeCloud can transform images by appending a style name to the URL, but only on
 read → type?
   SVG / AVIF ──────────────────────────────→ upload as-is (AVIF: warn, metadata kept)
   animated GIF ────────────────────────────→ upload as-is
-  JPEG / PNG / WebP / single-frame GIF
+  JPEG / PNG / WebP / single-frame GIF / HEIC
      → apply EXIF orientation (JPEG)
      → downscale if wider than max_width
      → candidates:
@@ -96,12 +97,14 @@ read → type?
          lossless WebP                   — PNG/GIF sources (keeps screenshot text sharp)
          re-encoded JPEG q90             — JPEG sources
      → pick the smallest candidate
-     → non-JPEG source and original still smaller? → upload original
+     → PNG/GIF/WebP source and original still smaller? → upload original
 ```
 
-- Re-encoding drops all metadata including GPS. JPEG originals are **never** uploaded as-is, because they are the ones most likely to carry location data.
+- Re-encoding drops all metadata including GPS. JPEG and HEIC originals are **never** uploaded as-is, because they are the ones most likely to carry location data (and browsers cannot show HEIC).
 - AVIF has no usable Go codec, so it is passed through with a warning that EXIF/GPS is kept. (Possible fix: convert via macOS `sips` first.)
 - `Content-Type` follows the output; `Cache-Control: public, max-age=31536000, immutable`.
+- HEIF is detected from the `ftyp` major **and compatible** brands (`heic`, `heix`, `hevc`, …) and decoded explicitly: `image.Decode`'s sniffing only knows some major brands and misses files whose major brand is the generic `mif1`. `mif1`/`miaf` alone are not enough because AVIF uses them too.
+- HEIC orientation comes from the `irot`/`imir` properties, which libheif applies. The EXIF Orientation tag is deliberately not applied: HEIF makes the transformative properties authoritative, and applying both would double-rotate files that carry both (iPhone writes `irot`).
 - `--raw` skips this pipeline entirely and stores the object under a separate stem (§6).
 
 ## 6. Object naming
@@ -163,9 +166,19 @@ Nothing depends on it; it only helps answer "where did this image come from".
 - DogeCloud API calls retry up to 3 times on network errors / 5xx with exponential backoff. S3 calls rely on the SDK's retryer.
 - Batch operations continue after individual failures and exit non-zero at the end.
 
-## 11. Possible follow-ups
+## 11. Releases
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`:
+
+- cgo (libwebp) means no single runner can cross-compile everything, so each target builds on a matching runner: `macos-latest` builds darwin/arm64 natively and darwin/amd64 with `CC="clang -arch x86_64"`; Linux builds on `ubuntu-24.04` and `ubuntu-24.04-arm` inside a `golang:<go.mod version>-alpine` container as a fully static musl binary, so it runs on any distribution regardless of glibc version (checked on Ubuntu 18.04 / glibc 2.27). `MACOSX_DEPLOYMENT_TARGET=12.0`, the oldest macOS Go supports.
+- `-X main.version=<tag>` sets `dogeup version`; `go install` builds fall back to the module version from build info.
+- Assets are versionless (`dogeup_<os>_<arch>.tar.gz` + `checksums.txt`) so `install.sh` can use `releases/latest/download/…` without calling the API. Tags containing `-` are published as pre-releases.
+- Binaries are not notarised. `curl` does not set the quarantine attribute, so the install script works without Gatekeeper prompts; browser downloads need `xattr -d com.apple.quarantine`.
+- Windows is not built: the clipboard uses `pbcopy`, and cgo on Windows needs a MinGW toolchain.
+
+## 12. Possible follow-ups
 
 - `--clip`: upload an image straight from the clipboard (export PNG via `osascript`)
-- HEIC input via `sips -s format jpeg`
 - AVIF output
+- Homebrew tap (`brew install miyunda/tap/dogeup`), notarised macOS binaries
 - Orphan cleanup: list bucket objects, diff against references under `md_root`, confirm, delete

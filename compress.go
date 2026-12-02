@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/draw"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/chai2010/webp"
+	"github.com/gen2brain/heic" // libheif as WASM, no cgo
 	"github.com/rwcarlsen/goexif/exif"
 	xdraw "golang.org/x/image/draw"
 )
@@ -27,13 +29,40 @@ var contentTypes = map[string]string{
 	".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 	".png": "image/png", ".gif": "image/gif", ".svg": "image/svg+xml",
 	".avif": "image/avif", ".ico": "image/x-icon",
+	".heic": "image/heic", ".heif": "image/heif",
 }
 
 var imageExts = map[string]bool{
 	".webp": true, ".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".svg": true, ".avif": true,
+	".heic": true, ".heif": true,
 }
 
 func isImagePath(p string) bool { return imageExts[strings.ToLower(filepath.Ext(p))] }
+
+// heifBrands are the ftyp brands of HEVC-coded HEIF. The generic mif1/miaf brands are
+// not enough on their own because AVIF uses them too.
+var heifBrands = map[string]bool{
+	"heic": true, "heix": true, "heim": true, "heis": true,
+	"hevc": true, "hevx": true, "hevm": true, "hevs": true,
+}
+
+// isHEIF checks the major and compatible brands. image.Decode's sniffing only knows a
+// few major brands and misses files whose major brand is mif1.
+func isHEIF(data []byte) bool {
+	if len(data) < 16 || string(data[4:8]) != "ftyp" {
+		return false
+	}
+	end := min(int(binary.BigEndian.Uint32(data)), len(data))
+	if heifBrands[string(data[8:12])] {
+		return true
+	}
+	for i := 16; i+4 <= end; i += 4 {
+		if heifBrands[string(data[i:i+4])] {
+			return true
+		}
+	}
+	return false
+}
 
 func passthrough(data []byte, ext, note string) *Compressed {
 	ext = strings.ToLower(ext)
@@ -57,19 +86,26 @@ func compress(data []byte, name string, quality, maxWidth int) (*Compressed, err
 		return passthrough(data, ext, "as-is, metadata kept"), nil
 	}
 
-	_, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("unsupported image %s: %w", name, err)
-	}
-	if format == "gif" {
-		if g, err := gif.DecodeAll(bytes.NewReader(data)); err == nil && len(g.Image) > 1 {
-			return passthrough(data, ".gif", "animated gif, as-is"), nil
+	var img image.Image
+	var err error
+	format := "heic"
+	if isHEIF(data) {
+		// libheif applies irot/imir; HEIF ignores the EXIF orientation tag by design.
+		if img, err = heic.Decode(bytes.NewReader(data)); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", name, err)
 		}
-	}
-
-	img, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("decode %s: %w", name, err)
+	} else {
+		if _, format, err = image.DecodeConfig(bytes.NewReader(data)); err != nil {
+			return nil, fmt.Errorf("unsupported image %s: %w", name, err)
+		}
+		if format == "gif" {
+			if g, err := gif.DecodeAll(bytes.NewReader(data)); err == nil && len(g.Image) > 1 {
+				return passthrough(data, ".gif", "animated gif, as-is"), nil
+			}
+		}
+		if img, _, err = image.Decode(bytes.NewReader(data)); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", name, err)
+		}
 	}
 	if format == "jpeg" {
 		img = applyOrientation(img, jpegOrientation(data))
@@ -108,9 +144,9 @@ func compress(data []byte, name string, quality, maxWidth int) (*Compressed, err
 			best = c
 		}
 	}
-	// Non-JPEG originals rarely carry location data, so keep them if nothing beats them.
-	if format != "jpeg" && len(best.Data) >= len(data) {
-		origExt := map[string]string{"png": ".png", "gif": ".gif", "webp": ".webp"}[format]
+	// PNG/GIF/WebP originals rarely carry location data, so keep them if nothing beats them.
+	// JPEG and HEIC (camera formats; browsers can't show HEIC) are always re-encoded.
+	if origExt, ok := map[string]string{"png": ".png", "gif": ".gif", "webp": ".webp"}[format]; ok && len(best.Data) >= len(data) {
 		return passthrough(data, origExt, "original is smaller, as-is"), nil
 	}
 	return best, nil

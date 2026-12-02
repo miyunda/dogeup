@@ -1,0 +1,21 @@
+# OS
+.DS_Store
+._*
+Thumbs.db
+
+# Editors
+.idea/
+.vscode/
+.zed/
+*.swp
+
+# Build
+/dogeup
+/dist/
+*.test
+*.out
+
+# Local config / secrets
+config.toml
+.env
+*.bak

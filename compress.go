@@ -1,0 +1,184 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/draw"
+	"image/gif"
+	"image/jpeg"
+	_ "image/png"
+	"path/filepath"
+	"strings"
+
+	"github.com/chai2010/webp"
+	"github.com/rwcarlsen/goexif/exif"
+	xdraw "golang.org/x/image/draw"
+)
+
+type Compressed struct {
+	Data        []byte
+	Ext         string // with leading dot
+	ContentType string
+	Note        string // what happened, for the progress line
+}
+
+var contentTypes = map[string]string{
+	".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+	".png": "image/png", ".gif": "image/gif", ".svg": "image/svg+xml",
+	".avif": "image/avif", ".ico": "image/x-icon",
+}
+
+var imageExts = map[string]bool{
+	".webp": true, ".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".svg": true, ".avif": true,
+}
+
+func isImagePath(p string) bool { return imageExts[strings.ToLower(filepath.Ext(p))] }
+
+func passthrough(data []byte, ext, note string) *Compressed {
+	ext = strings.ToLower(ext)
+	if ext == ".jpeg" {
+		ext = ".jpg"
+	}
+	ct := contentTypes[ext]
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	return &Compressed{Data: data, Ext: ext, ContentType: ct, Note: note}
+}
+
+func compress(data []byte, name string, quality, maxWidth int) (*Compressed, error) {
+	ext := strings.ToLower(filepath.Ext(name))
+	if ext == ".svg" {
+		return passthrough(data, ext, "as-is"), nil
+	}
+	if ext == ".avif" {
+		// No usable AVIF codec in Go; the caller warns that metadata is kept.
+		return passthrough(data, ext, "as-is, metadata kept"), nil
+	}
+
+	_, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("unsupported image %s: %w", name, err)
+	}
+	if format == "gif" {
+		if g, err := gif.DecodeAll(bytes.NewReader(data)); err == nil && len(g.Image) > 1 {
+			return passthrough(data, ".gif", "animated gif, as-is"), nil
+		}
+	}
+
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", name, err)
+	}
+	if format == "jpeg" {
+		img = applyOrientation(img, jpegOrientation(data))
+	}
+	img = limitWidth(img, maxWidth)
+
+	var candidates []*Compressed
+	add := func(b []byte, ext, note string) {
+		candidates = append(candidates, &Compressed{Data: b, Ext: ext, ContentType: contentTypes[ext], Note: note})
+	}
+
+	var buf bytes.Buffer
+	if err := webp.Encode(&buf, img, &webp.Options{Quality: float32(quality)}); err != nil {
+		return nil, fmt.Errorf("webp encode %s: %w", name, err)
+	}
+	add(buf.Bytes(), ".webp", "webp")
+
+	if format == "png" || format == "gif" {
+		// Lossy WebP can blur text in screenshots; lossless often wins for flat graphics.
+		var lb bytes.Buffer
+		if err := webp.Encode(&lb, img, &webp.Options{Lossless: true}); err == nil {
+			add(lb.Bytes(), ".webp", "webp lossless")
+		}
+	}
+	if format == "jpeg" {
+		// Re-encoded JPEG as a fallback that still strips EXIF/GPS.
+		var jb bytes.Buffer
+		if err := jpeg.Encode(&jb, img, &jpeg.Options{Quality: 90}); err == nil {
+			add(jb.Bytes(), ".jpg", "jpeg re-encoded")
+		}
+	}
+
+	best := candidates[0]
+	for _, c := range candidates[1:] {
+		if len(c.Data) < len(best.Data) {
+			best = c
+		}
+	}
+	// Non-JPEG originals rarely carry location data, so keep them if nothing beats them.
+	if format != "jpeg" && len(best.Data) >= len(data) {
+		origExt := map[string]string{"png": ".png", "gif": ".gif", "webp": ".webp"}[format]
+		return passthrough(data, origExt, "original is smaller, as-is"), nil
+	}
+	return best, nil
+}
+
+func jpegOrientation(data []byte) int {
+	x, err := exif.Decode(bytes.NewReader(data))
+	if err != nil {
+		return 1
+	}
+	tag, err := x.Get(exif.Orientation)
+	if err != nil {
+		return 1
+	}
+	o, err := tag.Int(0)
+	if err != nil {
+		return 1
+	}
+	return o
+}
+
+// applyOrientation maps EXIF orientation 1–8 to an upright image.
+func applyOrientation(src image.Image, o int) image.Image {
+	if o < 2 || o > 8 {
+		return src
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dw, dh := w, h
+	if o >= 5 {
+		dw, dh = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			var dx, dy int
+			switch o {
+			case 2:
+				dx, dy = w-1-x, y
+			case 3:
+				dx, dy = w-1-x, h-1-y
+			case 4:
+				dx, dy = x, h-1-y
+			case 5:
+				dx, dy = y, x
+			case 6:
+				dx, dy = h-1-y, x
+			case 7:
+				dx, dy = h-1-y, w-1-x
+			case 8:
+				dx, dy = y, w-1-x
+			}
+			dst.Set(dx, dy, src.At(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	return dst
+}
+
+func limitWidth(src image.Image, maxWidth int) image.Image {
+	b := src.Bounds()
+	if maxWidth <= 0 || b.Dx() <= maxWidth {
+		return src
+	}
+	h := b.Dy() * maxWidth / b.Dx()
+	if h < 1 {
+		h = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, maxWidth, h))
+	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+	return dst
+}

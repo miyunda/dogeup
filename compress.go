@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/chai2010/webp"
+	_ "github.com/gen2brain/heic" // registers the "heic" decoder (libheif as WASM, no cgo)
 	"github.com/rwcarlsen/goexif/exif"
 	xdraw "golang.org/x/image/draw"
 )
@@ -27,10 +28,12 @@ var contentTypes = map[string]string{
 	".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 	".png": "image/png", ".gif": "image/gif", ".svg": "image/svg+xml",
 	".avif": "image/avif", ".ico": "image/x-icon",
+	".heic": "image/heic", ".heif": "image/heif",
 }
 
 var imageExts = map[string]bool{
 	".webp": true, ".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".svg": true, ".avif": true,
+	".heic": true, ".heif": true,
 }
 
 func isImagePath(p string) bool { return imageExts[strings.ToLower(filepath.Ext(p))] }
@@ -108,9 +111,9 @@ func compress(data []byte, name string, quality, maxWidth int) (*Compressed, err
 			best = c
 		}
 	}
-	// Non-JPEG originals rarely carry location data, so keep them if nothing beats them.
-	if format != "jpeg" && len(best.Data) >= len(data) {
-		origExt := map[string]string{"png": ".png", "gif": ".gif", "webp": ".webp"}[format]
+	// PNG/GIF/WebP originals rarely carry location data, so keep them if nothing beats them.
+	// JPEG and HEIC (camera formats; browsers can't show HEIC) are always re-encoded.
+	if origExt, ok := map[string]string{"png": ".png", "gif": ".gif", "webp": ".webp"}[format]; ok && len(best.Data) >= len(data) {
 		return passthrough(data, origExt, "original is smaller, as-is"), nil
 	}
 	return best, nil

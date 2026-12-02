@@ -228,3 +228,28 @@ func TestTokenCacheIsPerAccount(t *testing.T) {
 		t.Fatal("token expiring within 5 minutes must not be reused")
 	}
 }
+
+func TestCompressHEIC(t *testing.T) {
+	// 64x32 photo rotated 90° via the HEIC irot box; decoding must apply it.
+	data, err := os.ReadFile("testdata/rotated.heic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isImagePath("IMG_0001.HEIC") {
+		t.Fatal(".HEIC should be treated as an image")
+	}
+	c, err := compress(data, "rotated.heic", 80, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Ext != ".webp" || c.ContentType != "image/webp" {
+		t.Fatalf("got %s %s, want .webp", c.Ext, c.ContentType)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(c.Data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Width != 32 || cfg.Height != 64 {
+		t.Fatalf("size %dx%d, want 32x64 (rotation not applied?)", cfg.Width, cfg.Height)
+	}
+}

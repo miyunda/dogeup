@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # cgo (libwebp) rules out a single cross-compiling runner, so build per platform.
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { goos: darwin, goarch: arm64, runner: macos-latest, cc: clang }
+          - { goos: darwin, goarch: amd64, runner: macos-latest, cc: clang -arch x86_64 }
+          - { goos: linux, goarch: amd64, runner: ubuntu-24.04, cc: gcc }
+          - { goos: linux, goarch: arm64, runner: ubuntu-24.04-arm, cc: gcc }
+    runs-on: ${{ matrix.runner }}
+    env:
+      CGO_ENABLED: "1"
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      CC: ${{ matrix.cc }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test
+        if: matrix.goarch != 'amd64' || matrix.goos != 'darwin'
+        run: go test ./...
+      - name: Build
+        run: |
+          go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/dogeup .
+          cp README.md README_CN.md dist/
+          tar -C dist -czf "dogeup_${GOOS}_${GOARCH}.tar.gz" dogeup README.md README_CN.md
+      - name: Smoke test
+        if: matrix.goarch != 'amd64' || matrix.goos != 'darwin'
+        run: dist/dogeup version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dogeup_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: dogeup_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum *.tar.gz > checksums.txt && cat checksums.txt
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            $([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease)

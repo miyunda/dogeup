@@ -5,7 +5,8 @@
 Compress blog images to WebP and upload them to [DogeCloud](https://www.dogecloud.com/) object storage, printing ready-to-paste Markdown image links.
 
 - Single Go binary, no runtime dependencies
-- Local WebP conversion, width limit, EXIF/GPS stripped from JPEG/PNG/WebP/GIF — saves both storage and CDN traffic
+- Local WebP conversion, width limit, EXIF/GPS stripped from JPEG/PNG/WebP/GIF/HEIC — saves both storage and CDN traffic
+- iPhone HEIC photos are converted to WebP automatically
 - Objects are named by the **hash of the original file**: re-uploads are deduplicated and URLs never change
 - Whole-post mode: upload every local image in a Markdown file and rewrite the links in place
 - Delete / replace uploaded images, with automatic CDN cache purge
@@ -14,11 +15,30 @@ Design details: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Install
 
+macOS (Apple Silicon / Intel) and Linux (amd64 / arm64):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/miyunda/dogeup/main/install.sh | sh
+```
+
+This downloads the latest [release](https://github.com/miyunda/dogeup/releases), verifies its SHA-256 checksum and installs `dogeup` to `/usr/local/bin` (asking for your password if that directory needs sudo). Run the same command again to upgrade. Options:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/miyunda/dogeup/main/install.sh | DOGEUP_VERSION=v0.1.0 sh              # a specific version
+curl -fsSL https://raw.githubusercontent.com/miyunda/dogeup/main/install.sh | DOGEUP_INSTALL_DIR=~/.local/bin sh    # no sudo
+```
+
+Check it worked with `dogeup version`. To uninstall, delete the binary (`sudo rm /usr/local/bin/dogeup`) and optionally `~/.config/dogeup/`.
+
+Downloaded the archive from the Releases page in a browser instead? macOS will quarantine it; clear that with `xattr -d com.apple.quarantine dogeup`.
+
+### From source
+
 ```bash
 go install github.com/miyunda/dogeup@latest
 ```
 
-Building requires the Xcode Command Line Tools (WebP encoding embeds libwebp via cgo). The resulting binary only links system libraries.
+Requires Go and a C compiler (Xcode Command Line Tools on macOS; WebP encoding embeds libwebp via cgo). The binary lands in `$(go env GOPATH)/bin` (usually `~/go/bin`); add that to your `PATH` to run it as `dogeup`.
 
 ## Configuration
 
@@ -51,7 +71,7 @@ dogeup shot.png
 # ![shot](https://img.example.com/blog/3fa9c2e1b7d04e55.webp)
 # (copied to clipboard)
 
-dogeup a.png b.jpg c.gif       # several at once
+dogeup a.png b.jpg IMG_0001.HEIC  # several at once
 dogeup --url shot.png          # bare URL instead of Markdown
 dogeup --raw shot.png          # skip compression (stored separately as <hash>-raw.<ext>; metadata kept)
 dogeup --force shot.png        # re-compress and overwrite (e.g. after changing quality); purges CDN
@@ -113,6 +133,7 @@ Run it via the command palette → `task: spawn`.
 ## Caveats
 
 - **Deleted is not gone.** `rm` purges the CDN, but readers' browser caches, RSS readers and archives (archive.org etc.) may keep copies. Act early on sensitive images.
+- HEIC is decoded with an embedded WebAssembly build of libheif, so it is slower than other formats (about 1 s for a 12 MP photo). `--raw` uploads HEIC unchanged, which most browsers cannot display.
 - AVIF and SVG are uploaded as-is. AVIF metadata (EXIF/GPS) is **not** stripped; you get a warning.
 - If `--force` produces a different extension than before, the old object is kept (posts may still link it). Use `dogeup replace` to migrate and delete it.
 - Hash-based URLs are unguessable, so images no post links to cannot be enumerated by outsiders.

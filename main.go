@@ -9,8 +9,23 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 )
+
+// version is set by release builds via -ldflags "-X main.version=v0.1.0".
+var version = ""
+
+func versionString() string {
+	if version != "" {
+		return version
+	}
+	// go install github.com/miyunda/dogeup@vX.Y.Z records the module version.
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
 
 const usage = `dogeup - compress blog images to WebP and upload them to DogeCloud
 
@@ -19,6 +34,7 @@ Usage:
   dogeup rm [--in dir] <url|image>...      delete uploaded images and purge CDN cache
   dogeup replace [--in dir] <old-url> <new-image>
                                           upload new image, rewrite references, delete old one
+  dogeup version                          print the version
 
 Flags:
 `
@@ -54,6 +70,9 @@ func run(args []string) error {
 			return runRm(args[1:])
 		case "replace":
 			return runReplace(args[1:])
+		case "version", "--version", "-version", "-v":
+			fmt.Println("dogeup", versionString())
+			return nil
 		}
 	}
 
